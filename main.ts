@@ -87,268 +87,284 @@ export const DEFAULT_PARAMS: Params = {
   cooldownSlots: 1_000_000,
 };
 
-interface Tick {
+interface SeenTrade {
   slot: number;
   isBuy: boolean;
-  sol: bigint;
-  user: Pubkey;
-  vq: bigint;
-  vt: bigint;
+  lamports: bigint;
+  wallet: Pubkey;
+  vQuote: bigint;
+  vToken: bigint;
 }
 
-interface Coin {
+interface Watched {
   mint: Pubkey;
-  createSlot: number;
-  creator: Pubkey;
-  vq0: bigint;
-  vt0: bigint;
-  devBuy: bigint;
-  trades: number;
-  buyers: Set<Pubkey>;
-  bought: bigint;
-  soldByOthers: bigint;
-  devSold: boolean;
-  lastTradeSlot: number;
-  recent: Tick[];
-  boughtOnce: boolean;
-  done: boolean;
-  complete: boolean;
-  lastExitSlot: number;
-  whaleBuySlot: number;
+  bornSlot: number;
+  maker: Pubkey;
+  openQuote: bigint;
+  openTokens: bigint;
+  makerBuy: bigint;
+  nTrades: number;
+  wallets: Set<Pubkey>;
+  inFlow: bigint;
+  outFlow: bigint;
+  makerDumped: boolean;
+  lastActive: number;
+  tape: SeenTrade[];
+  tried: boolean;
+  finished: boolean;
+  gone: boolean;
+  lastClosed: number;
+  bigBuySlot: number;
 }
 
-interface Held {
-  openedSlot: number;
-  txPaid: bigint;
-  best: bigint;
-  tookTp1: boolean;
-  hist: { slot: number; vq: bigint; vt: bigint }[];
+interface Position {
+  startSlot: number;
+  feesPaid: bigint;
+  peak: bigint;
+  halfTaken: boolean;
+  prices: { slot: number; vQuote: bigint; vToken: bigint }[];
 }
 
 const FEE_BPS = 125n;
 
-/** What selling `tokens` against (vq, vt) would pay after curve fees (95 + 30 bps). */
-function sellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
-  if (tokens <= 0n || vt <= 0n) return 0n;
-  const q = (tokens * vq) / (vt + tokens);
+/** What selling `tokens` against (vQuote, vToken) would pay after curve fees (95 + 30 bps). */
+function cashOut(tokens: bigint, vQuote: bigint, vToken: bigint): bigint {
+  if (tokens <= 0n || vToken <= 0n) return 0n;
+  const q = (tokens * vQuote) / (vToken + tokens);
   return q - (q * FEE_BPS + BPS - 1n) / BPS;
 }
 
 export function createStrategy(params: Params = DEFAULT_PARAMS) {
   const P = params;
-  const coins = new Map<Pubkey, Coin>();
-  const held = new Map<Pubkey, Held>();
-  const selling = new Set<Pubkey>();
+  const watch = new Map<Pubkey, Watched>();
+  const live = new Map<Pubkey, Position>();
+  const closing = new Set<Pubkey>();
   const stake = BigInt(P.stakeLamports);
   const minNet = BigInt(P.minNetLamports);
 
-  function readEvents(batch: Batch): void {
+  function noteBatch(batch: Batch): void {
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
-        coins.set(e.mint, {
+        watch.set(e.mint, {
           mint: e.mint,
-          createSlot: e.slot,
-          creator: e.creator,
-          vq0: BigInt(e.virtual_quote_reserves),
-          vt0: BigInt(e.virtual_token_reserves),
-          devBuy: 0n,
-          trades: 0,
-          buyers: new Set(),
-          bought: 0n,
-          soldByOthers: 0n,
-          devSold: false,
-          lastTradeSlot: e.slot,
-          recent: [],
-          boughtOnce: false,
-          done: false,
-          complete: false,
-          lastExitSlot: -1_000_000_000,
-          whaleBuySlot: -1_000_000_000,
+          bornSlot: e.slot,
+          maker: e.creator,
+          openQuote: BigInt(e.virtual_quote_reserves),
+          openTokens: BigInt(e.virtual_token_reserves),
+          makerBuy: 0n,
+          nTrades: 0,
+          wallets: new Set(),
+          inFlow: 0n,
+          outFlow: 0n,
+          makerDumped: false,
+          lastActive: e.slot,
+          tape: [],
+          tried: false,
+          finished: false,
+          gone: false,
+          lastClosed: -1_000_000_000,
+          bigBuySlot: -1_000_000_000,
         });
       } else if (e.event === 'TradeEvent') {
-        const c = coins.get(e.mint);
-        if (c === undefined) continue;
-        const sol = BigInt(e.sol_amount);
-        c.trades += 1;
-        c.lastTradeSlot = e.slot;
-        c.recent.push({ slot: e.slot, isBuy: e.is_buy, sol, user: e.user, vq: BigInt(e.virtual_quote_reserves), vt: BigInt(e.virtual_token_reserves) });
-        const isDev = e.user === c.creator;
+        const w = watch.get(e.mint);
+        if (w === undefined) continue;
+        const lamports = BigInt(e.sol_amount);
+        w.nTrades += 1;
+        w.lastActive = e.slot;
+        w.tape.push({ slot: e.slot, isBuy: e.is_buy, lamports, wallet: e.user, vQuote: BigInt(e.virtual_quote_reserves), vToken: BigInt(e.virtual_token_reserves) });
+        const byMaker = e.user === w.maker;
         if (e.is_buy) {
-          c.bought += sol;
-          if (P.whaleExitLamports > 0 && sol >= BigInt(P.whaleExitLamports)) c.whaleBuySlot = e.slot;
-          if (isDev && e.slot === c.createSlot) c.devBuy += sol;
-          else if (!isDev) c.buyers.add(e.user);
-        } else if (isDev) {
-          c.devSold = true;
+          w.inFlow += lamports;
+          if (P.whaleExitLamports > 0 && lamports >= BigInt(P.whaleExitLamports)) w.bigBuySlot = e.slot;
+          if (byMaker && e.slot === w.bornSlot) w.makerBuy += lamports;
+          else if (!byMaker) w.wallets.add(e.user);
+        } else if (byMaker) {
+          w.makerDumped = true;
         } else {
-          c.soldByOthers += sol;
+          w.outFlow += lamports;
         }
       } else {
-        const c = coins.get(e.mint);
-        if (c !== undefined) {
-          c.complete = true;
-          c.done = true;
+        const w = watch.get(e.mint);
+        if (w !== undefined) {
+          w.gone = true;
+          w.finished = true;
         }
       }
     }
   }
 
-  function hasPending(state: BotState, mint: Pubkey, side: 'buy' | 'sell'): boolean {
+  function orderOpen(state: BotState, mint: Pubkey, side: 'buy' | 'sell'): boolean {
     for (const p of state.pending.values()) if (p.order.mint === mint && p.order.side === side) return true;
     return false;
   }
 
   /** Net lamports bought minus sold over the last flowWindow slots. */
-  function flowWindowNet(c: Coin, slot: number): bigint {
+  function recentFlow(w: Watched, slot: number): bigint {
     let net = 0n;
     const from = slot - P.flowWindow;
-    for (let i = c.recent.length - 1; i >= 0; i--) {
-      const t = c.recent[i]!;
+    for (let i = w.tape.length - 1; i >= 0; i--) {
+      const t = w.tape[i]!;
       if (t.slot <= from) break;
-      net += t.isBuy ? t.sol : -t.sol;
+      net += t.isBuy ? t.lamports : -t.lamports;
     }
     return net;
   }
 
+  // Half-take first: when the +20% step is crossed we bank half and wait; a full close is judged on the same marks but only acts when no half-take fires.
+  function decideClose(
+    state: BotState,
+    mint: Pubkey,
+    held: { token_amount: bigint; cost_lamports: bigint },
+    p: Position,
+    w: Watched | undefined,
+    px: { vQuote: bigint; vToken: bigint },
+    fee: bigint,
+  ): { close: boolean; takeHalf: boolean } {
+    const now = cashOut(held.token_amount, px.vQuote, px.vToken) - fee;
+    const spent = held.cost_lamports + p.feesPaid;
+    if (now > p.peak) p.peak = now;
+    p.prices.push({ slot: state.slot, vQuote: px.vQuote, vToken: px.vToken });
+    while (p.prices.length > 0 && p.prices[0]!.slot < state.slot - P.spikeWindow - 5) p.prices.shift();
+    let close = false;
+    if (P.spikeExitBps > 0) {
+      for (const prior of p.prices) {
+        if (prior.slot > state.slot - P.spikeWindow) break;
+        if (prior.vToken > 0n && px.vToken > 0n && px.vQuote * prior.vToken * BPS >= prior.vQuote * px.vToken * BigInt(10_000 + P.spikeExitBps)) { close = true; break; }
+      }
+    }
+    if (!close && w !== undefined && P.whaleExitLamports > 0 && w.bigBuySlot === state.slot) close = true;
+    let takeHalf = false;
+    if (spent > 0n) {
+      if (!p.halfTaken && now * BPS >= spent * (BPS + BigInt(P.tp1Bps))) takeHalf = true;
+      if (now * BPS >= spent * (BPS + BigInt(P.tpBps))) close = true;
+      if (now * BPS <= spent * (BPS - BigInt(P.slBps))) close = true;
+      if (p.peak * BPS >= spent * (BPS + BigInt(P.trailArmBps)) && now * BPS <= p.peak * (BPS - BigInt(P.trailBps))) close = true;
+    }
+    if (!p.halfTaken && state.slot - p.startSlot >= P.maxHold) close = true;
+    if (w !== undefined) {
+      if (P.exitOnDevSell && w.makerDumped) close = true;
+      if (state.slot - w.lastActive >= P.staleSlots) close = true;
+    }
+    return { close, takeHalf };
+  }
+
   return {
     onBatch(state: BotState, batch: Batch): OrderInput[] {
-      readEvents(batch);
-      const orders: OrderInput[] = [];
-      const cap = state.hello.caps.max_orders_per_batch;
-      const tx = state.txFeeLamports();
-      const marks = new Map<Pubkey, { vq: bigint; vt: bigint }>();
-      for (const m of batch.marks) marks.set(m.mint, { vq: BigInt(m.virtual_quote_reserves), vt: BigInt(m.virtual_token_reserves) });
+      noteBatch(batch);
+      const acts: OrderInput[] = [];
+      const limit = state.hello.caps.max_orders_per_batch;
+      const fee = state.txFeeLamports();
+      const marks = new Map<Pubkey, { vQuote: bigint; vToken: bigint }>();
+      for (const m of batch.marks) marks.set(m.mint, { vQuote: BigInt(m.virtual_quote_reserves), vToken: BigInt(m.virtual_token_reserves) });
 
       for (const f of batch.fills) {
         if (f.client_id.startsWith('_')) {
-          held.delete(f.mint);
-          selling.delete(f.mint);
-          const c = coins.get(f.mint);
-          if (c !== undefined) c.lastExitSlot = state.slot;
+          live.delete(f.mint);
+          closing.delete(f.mint);
+          const w = watch.get(f.mint);
+          if (w !== undefined) w.lastClosed = state.slot;
           continue;
         }
-        const h = held.get(f.mint);
-        if (h !== undefined && f.status !== 'rejected') h.txPaid += BigInt(f.tx_fee_lamports);
-        if (f.side === 'buy' && f.status === 'filled' && h === undefined) {
-          held.set(f.mint, { openedSlot: f.slot, txPaid: BigInt(f.tx_fee_lamports), best: 0n, tookTp1: false, hist: [] });
+        const p = live.get(f.mint);
+        if (p !== undefined && f.status !== 'rejected') p.feesPaid += BigInt(f.tx_fee_lamports);
+        if (f.side === 'buy' && f.status === 'filled' && p === undefined) {
+          live.set(f.mint, { startSlot: f.slot, feesPaid: BigInt(f.tx_fee_lamports), peak: 0n, halfTaken: false, prices: [] });
         }
       }
-      for (const mint of [...selling]) if (!hasPending(state, mint, 'sell')) selling.delete(mint);
-      for (const mint of [...held.keys()]) {
-        if (!state.positions.has(mint) && !selling.has(mint) && !hasPending(state, mint, 'buy')) {
-          held.delete(mint);
-          const c = coins.get(mint);
-          if (c !== undefined) c.lastExitSlot = state.slot;
+      for (const mint of [...closing]) if (!orderOpen(state, mint, 'sell')) closing.delete(mint);
+      for (const mint of [...live.keys()]) {
+        if (!state.positions.has(mint) && !closing.has(mint) && !orderOpen(state, mint, 'buy')) {
+          live.delete(mint);
+          const w = watch.get(mint);
+          if (w !== undefined) w.lastClosed = state.slot;
         }
       }
 
       // Exits first. Sell into strength (whale buy / spike) before anything else: in this
       // market a pump is someone else's exit liquidity, and it is gone within slots.
-      for (const [mint, pos] of state.positions) {
-        if (orders.length >= cap) break;
-        if (selling.has(mint)) continue;
-        const c = coins.get(mint);
-        let h = held.get(mint);
-        if (h === undefined) {
-          h = { openedSlot: state.slot, txPaid: tx, best: 0n, tookTp1: false, hist: [] };
-          held.set(mint, h);
+      for (const [mint, held] of state.positions) {
+        if (acts.length >= limit) break;
+        if (closing.has(mint)) continue;
+        const w = watch.get(mint);
+        let p = live.get(mint);
+        if (p === undefined) {
+          p = { startSlot: state.slot, feesPaid: fee, peak: 0n, halfTaken: false, prices: [] };
+          live.set(mint, p);
         }
-        let mk = marks.get(mint);
-        if (mk === undefined) {
+        let px = marks.get(mint);
+        if (px === undefined) {
           const cv = state.curves.get(mint);
           if (cv === undefined) continue;
-          mk = { vq: cv.virtual_quote_reserves, vt: cv.virtual_token_reserves };
+          px = { vQuote: cv.virtual_quote_reserves, vToken: cv.virtual_token_reserves };
         }
-        const value = sellValue(pos.token_amount, mk.vq, mk.vt) - tx;
-        const basis = pos.cost_lamports + h.txPaid;
-        if (value > h.best) h.best = value;
-        h.hist.push({ slot: state.slot, vq: mk.vq, vt: mk.vt });
-        while (h.hist.length > 0 && h.hist[0]!.slot < state.slot - P.spikeWindow - 5) h.hist.shift();
-        let exit = false;
-        if (P.spikeExitBps > 0) {
-          for (const old of h.hist) {
-            if (old.slot > state.slot - P.spikeWindow) break;
-            if (old.vt > 0n && mk.vt > 0n && mk.vq * old.vt * BPS >= old.vq * mk.vt * BigInt(10_000 + P.spikeExitBps)) { exit = true; break; }
+        const { close, takeHalf } = decideClose(state, mint, held, p, w, px, fee);
+        if (takeHalf) {
+          const half = (held.token_amount * BigInt(P.tp1PartBps)) / BPS;
+          if (half > 0n && half < held.token_amount) {
+            acts.push({ side: 'sell', mint, token_amount: half, max_slippage_bps: 10_000 });
+            closing.add(mint);
+            p.halfTaken = true;
+            p.peak = 0n;
+            continue;
           }
         }
-        if (!exit && c !== undefined && P.whaleExitLamports > 0 && c.whaleBuySlot === state.slot) exit = true;
-        if (basis > 0n) {
-          if (!h.tookTp1 && value * BPS >= basis * (BPS + BigInt(P.tp1Bps))) {
-            const part = (pos.token_amount * BigInt(P.tp1PartBps)) / BPS;
-            if (part > 0n && part < pos.token_amount) {
-              orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 });
-              selling.add(mint);
-              h.tookTp1 = true;
-              h.best = 0n;
-              continue;
-            }
-          }
-          if (value * BPS >= basis * (BPS + BigInt(P.tpBps))) exit = true;
-          if (value * BPS <= basis * (BPS - BigInt(P.slBps))) exit = true;
-          if (h.best * BPS >= basis * (BPS + BigInt(P.trailArmBps)) && value * BPS <= h.best * (BPS - BigInt(P.trailBps))) exit = true;
-        }
-        if (!h.tookTp1 && state.slot - h.openedSlot >= P.maxHold) exit = true;
-        if (c !== undefined) {
-          if (P.exitOnDevSell && c.devSold) exit = true;
-          if (state.slot - c.lastTradeSlot >= P.staleSlots) exit = true;
-        }
-        if (!exit) continue;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
-        selling.add(mint);
-        if (c !== undefined) {
-          c.done = true;
-          c.lastExitSlot = state.slot;
+        if (!close) continue;
+        acts.push({ side: 'sell', mint, token_amount: held.token_amount, max_slippage_bps: 10_000 });
+        closing.add(mint);
+        if (w !== undefined) {
+          w.finished = true;
+          w.lastClosed = state.slot;
         }
       }
 
-      // Entries: one 0.1 SOL ticket per coin, only in its 100-200 slot window, only after it
-      // has already run at least 60% from creation with buyers and net inflow to back it.
+      // Entries: one 0.3 SOL ticket per coin, only in its 100-200 slot window, only after it
+      // has already run at least 110% from creation with buyers and net inflow to back it.
       // Never chase a coin that already ran past 10x, one the creator is dumping, or one
       // whose recent flow has turned negative.
-      let free = state.freeCashLamports() - tx * BigInt(orders.length);
-      let open = state.committedPositionCount();
-      for (const c of coins.values()) {
-        if (orders.length >= cap) break;
-        if (c.done || c.complete || c.boughtOnce) continue;
-        const age = state.slot - c.createSlot;
+      let spare = state.freeCashLamports() - fee * BigInt(acts.length);
+      let nOpen = state.committedPositionCount();
+      for (const w of watch.values()) {
+        if (acts.length >= limit) break;
+        if (w.finished || w.gone || w.tried) continue;
+        const age = state.slot - w.bornSlot;
         if (age < P.minAge || age > P.maxAge) {
-          if (age > P.maxAge) c.done = true;
+          if (age > P.maxAge) w.finished = true;
           continue;
         }
-        if (open >= state.hello.caps.max_open_positions) continue;
-        if (state.slot - c.lastTradeSlot > 10) continue;
-        if (state.slot - c.lastExitSlot < P.cooldownSlots) continue;
-        const curve = state.curves.get(c.mint);
-        if (curve === undefined || curve.complete) continue;
-        if (c.devSold) {
-          c.done = true;
+        if (nOpen >= state.hello.caps.max_open_positions) continue;
+        if (state.slot - w.lastActive > 10) continue;
+        if (state.slot - w.lastClosed < P.cooldownSlots) continue;
+        const cv = state.curves.get(w.mint);
+        if (cv === undefined || cv.complete) continue;
+        if (w.makerDumped) {
+          w.finished = true;
           continue;
         }
-        const rq = curve.real_quote_reserves;
-        if (rq < BigInt(P.minRealSol) || rq > BigInt(P.maxRealSol)) continue;
-        if (c.devBuy > BigInt(P.maxDevBuy)) continue;
-        if (c.trades < P.minTrades || c.buyers.size < P.minBuyers) continue;
-        const net = c.bought - c.soldByOthers;
-        if (net < minNet) continue;
-        if (c.bought > 0n && (c.soldByOthers * BPS) / c.bought > BigInt(P.maxSellRatioBps)) continue;
-        const fl = flowWindowNet(c, state.slot);
-        if (fl < BigInt(P.minFlowLamports)) continue;
-        const vq = curve.virtual_quote_reserves;
-        const vt = curve.virtual_token_reserves;
-        if (c.vt0 === 0n || c.vq0 === 0n || vt === 0n) continue;
-        const runup = (vq * c.vt0 * BPS) / (vt * c.vq0);
-        if (runup > BigInt(P.maxRunupBps) || runup < BigInt(P.minRunupBps)) continue;
-        const maxBuy = state.maxBuyLamports(c.mint);
-        let amount = stake;
-        if (amount > maxBuy) amount = maxBuy;
-        if (amount < 10_000_000n) continue;
-        if (free < amount + tx) continue;
-        orders.push({ side: 'buy', mint: c.mint, quote_lamports: amount, max_slippage_bps: P.buySlippageBps });
-        free -= amount + tx;
-        c.boughtOnce = true;
-        open += 1;
+        const real = cv.real_quote_reserves;
+        if (real < BigInt(P.minRealSol) || real > BigInt(P.maxRealSol)) continue;
+        if (w.makerBuy > BigInt(P.maxDevBuy)) continue;
+        if (w.nTrades < P.minTrades || w.wallets.size < P.minBuyers) continue;
+        const netIn = w.inFlow - w.outFlow;
+        if (netIn < minNet) continue;
+        if (w.inFlow > 0n && (w.outFlow * BPS) / w.inFlow > BigInt(P.maxSellRatioBps)) continue;
+        const flow = recentFlow(w, state.slot);
+        if (flow < BigInt(P.minFlowLamports)) continue;
+        const qv = cv.virtual_quote_reserves;
+        const tv = cv.virtual_token_reserves;
+        if (w.openTokens === 0n || w.openQuote === 0n || tv === 0n) continue;
+        const mult = (qv * w.openTokens * BPS) / (tv * w.openQuote);
+        if (mult > BigInt(P.maxRunupBps) || mult < BigInt(P.minRunupBps)) continue;
+        const maxIn = state.maxBuyLamports(w.mint);
+        let qty = stake;
+        if (qty > maxIn) qty = maxIn;
+        if (qty < 10_000_000n) continue;
+        if (spare < qty + fee) continue;
+        acts.push({ side: 'buy', mint: w.mint, quote_lamports: qty, max_slippage_bps: P.buySlippageBps });
+        spare -= qty + fee;
+        w.tried = true;
+        nOpen += 1;
       }
-      return orders;
+      return acts;
     },
   };
 }
